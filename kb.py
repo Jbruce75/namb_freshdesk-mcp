@@ -8,6 +8,16 @@ nothing breaks when the MCP server renames its tools.
   python3 kb.py search "printer"          -> top matching published KB articles
   python3 kb.py article 4000225005        -> full article text + attachment text
   python3 kb.py reply 1084039 reply.html  -> send reply.html as the public reply
+  python3 kb.py images 1084039 out_dir    -> save the ticket's image attachments
+
+Safety checks built into `images` (prints REFUSED and downloads nothing):
+  - Freshdesk has flagged the ticket as spam
+  - the requester email is not allowed (same allowlist as `reply`)
+  - the requester's display name contains an email address other than the
+    requester's own address (a common spoofing pattern)
+  SPF/DKIM/DMARC results are not exposed by the Freshdesk v2 API, so they are
+  not checked here. Files are only saved, never opened or executed; only
+  raster images whose bytes match their type are kept, and SVG is excluded.
 
 Safety checks built into `reply` (the script refuses, whatever the caller says):
   - requester email must be allowed: listed in allowed_requesters.txt (next to
@@ -241,10 +251,96 @@ def cmd_reply(ticket_id, body_file):
     print(f"SENT: reply {r.get('id')} on ticket {ticket_id} to {email}")
 
 
+# Raster image types only. SVG is excluded because it can carry script.
+IMAGE_SIGNATURES = {
+    ".png": (b"\x89PNG\r\n\x1a\n",),
+    ".jpg": (b"\xff\xd8\xff",),
+    ".jpeg": (b"\xff\xd8\xff",),
+    ".gif": (b"GIF87a", b"GIF89a"),
+    ".bmp": (b"BM",),
+    ".webp": (b"RIFF",),  # plus "WEBP" at offset 8, checked below
+}
+EMAIL_RE = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
+
+
+def _image_check_refusal(t):
+    """Return a refusal reason if the ticket looks like spam/phishing, else None."""
+    if t.get("spam"):
+        return "Freshdesk has flagged this ticket as spam"
+    email = _requester_email(t)
+    if not email or not _allowed(email):
+        return f"requester {email or '(unknown)'} is not an allowed address"
+    name = ((t.get("requester") or {}).get("name") or "").strip().lower()
+    for addr in EMAIL_RE.findall(name):
+        if addr.lower() != email:
+            return f"sender display name contains {addr.lower()}, which does not match the allowed address {email}"
+    return None
+
+
+def _safe_name(name, index, ext):
+    stem = os.path.splitext(os.path.basename(name or ""))[0]
+    stem = re.sub(r"[^A-Za-z0-9._-]+", "_", stem).strip("._")[:80] or "image"
+    return f"{index:02d}_{stem}{ext}"
+
+
+def _looks_like(ext, data):
+    if not any(data.startswith(sig) for sig in IMAGE_SIGNATURES[ext]):
+        return False
+    return ext != ".webp" or data[8:12] == b"WEBP"
+
+
+def cmd_images(ticket_id, out_dir):
+    t = _ticket(ticket_id)
+    reason = _image_check_refusal(t)
+    if reason:
+        print(f"REFUSED: {reason}. Nothing downloaded.")
+        sys.exit(1)
+    atts = list(t.get("attachments") or [])
+    convs = _get(f"https://{DOMAIN}/api/v2/tickets/{ticket_id}/conversations")
+    for c in convs or []:
+        if c.get("incoming") and not c.get("private"):
+            atts.extend(c.get("attachments") or [])
+    if os.path.exists(out_dir) and os.listdir(out_dir):
+        sys.exit(f"ERROR: {out_dir} is not empty; use a new, empty directory.")
+    os.makedirs(out_dir, exist_ok=True)
+    saved = 0
+    for att in atts:
+        name = att.get("name") or "attachment"
+        ext = os.path.splitext(name.lower())[1]
+        ctype = (att.get("content_type") or "").lower()
+        url = att.get("attachment_url") or ""
+        if ext not in IMAGE_SIGNATURES or not ctype.startswith("image/") or "svg" in ctype:
+            print(f"skipped: {name} (not a supported image type)", file=sys.stderr)
+            continue
+        if (att.get("size") or 0) > MAX_ATTACHMENT_BYTES:
+            print(f"skipped: {name} (larger than 10 MB)", file=sys.stderr)
+            continue
+        if urllib.parse.urlparse(url).scheme != "https":
+            print(f"skipped: {name} (no https download URL)", file=sys.stderr)
+            continue
+        # Attachment URLs are pre-signed; never send the Freshdesk key to them.
+        data = _get(url, with_auth=False, raw=True)
+        if len(data) > MAX_ATTACHMENT_BYTES:
+            print(f"skipped: {name} (larger than 10 MB)", file=sys.stderr)
+            continue
+        if not _looks_like(ext, data):
+            print(f"skipped: {name} (contents are not a {ext} image)", file=sys.stderr)
+            continue
+        saved += 1
+        path = os.path.join(out_dir, _safe_name(name, saved, ext))
+        # O_EXCL: never overwrite; 0o600: never executable.
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(fd, "wb") as f:
+            f.write(data)
+        print(os.path.abspath(path))
+    if not saved:
+        print("No image attachments saved.", file=sys.stderr)
+
+
 def main():
-    cmds = ("ticket", "search", "article", "reply", "requester")
+    cmds = ("ticket", "search", "article", "reply", "requester", "images")
     if len(sys.argv) < 3 or sys.argv[1] not in cmds:
-        sys.exit('Usage: python3 kb.py ticket <id> | search "<keywords>" | article <id> | reply <ticket_id> <file.html>')
+        sys.exit('Usage: python3 kb.py ticket <id> | search "<keywords>" | article <id> | reply <ticket_id> <file.html> | images <ticket_id> <out_dir>')
     cmd = sys.argv[1]
     if cmd == "search":
         cmd_search(" ".join(sys.argv[2:]))
@@ -252,6 +348,10 @@ def main():
         cmd_article(sys.argv[2])
     elif cmd in ("ticket", "requester"):
         cmd_ticket(sys.argv[2])
+    elif cmd == "images":
+        if len(sys.argv) < 4:
+            sys.exit("Usage: python3 kb.py images <ticket_id> <out_dir>")
+        cmd_images(sys.argv[2], sys.argv[3])
     else:
         if len(sys.argv) < 4:
             sys.exit("Usage: python3 kb.py reply <ticket_id> <file.html>")
